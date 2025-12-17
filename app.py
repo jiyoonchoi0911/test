@@ -147,4 +147,249 @@ class VideoProcessor(VideoTransformerBase):
         self.pose = mp_pose.Pose(static_image_mode=False, min_detection_confidence=0.5, model_complexity=1)
         self.baseline = None; self.calibrate_now = False
         self.distance_history = deque(maxlen=10)
-        self.latest_probs = {"good": 0.0, "mild":
+        self.latest_probs = {"good": 0.0, "mild": 0.0, "severe": 0.0}
+        self.latest_pred = "good"; self.latest_distance = 0.0
+        self.latest_latency = 0.0
+
+    def recv(self, frame):
+        # [수정] time.time() 대신 정밀도가 훨씬 높은 perf_counter() 사용
+        start_time = time.perf_counter()
+
+        img = frame.to_ndarray(format="bgr24"); h, w, _ = img.shape
+        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        
+        # 실제 추론 과정
+        results = self.pose.process(img_rgb)
+        
+        if results.pose_landmarks:
+            landmarks = results.pose_landmarks.landmark
+            try:
+                features, keypoints = extract_features_from_landmarks(landmarks, img.shape)
+                if self.calibrate_now:
+                    self.baseline = np.array(features); self.distance_history.clear(); self.calibrate_now = False
+                if self.baseline is not None:
+                    diff = np.array(features) - np.array(self.baseline)
+                    dist = float(np.linalg.norm(diff))
+                    self.distance_history.append(dist)
+                    avg_dist = float(np.mean(self.distance_history))
+                    self.latest_distance = avg_dist
+                    prob_dict = distance_to_probs(avg_dist)
+                    self.latest_probs = prob_dict
+                    self.latest_pred = max(prob_dict, key=prob_dict.get)
+                else:
+                    self.latest_distance = 0.0
+                    self.latest_probs = {"good": 1.0, "mild": 0.0, "severe": 0.0}
+                    self.latest_pred = "good"
+                
+                draw_visuals(img, keypoints, self.latest_pred)
+
+            except Exception: pass
+        
+        # [수정] 시간 측정 종료 및 ms 단위 변환
+        end_time = time.perf_counter()
+        processing_time = (end_time - start_time) * 1000
+        
+        # 0이 나오는 것을 방지하기 위해 최소값 보정 (선택사항이나, perf_counter 쓰면 거의 0 안나옴)
+        self.latest_latency = processing_time
+
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+# --- Layout Structure ---
+col_left, col_right = st.columns([3, 2])
+
+# Global variables
+display_probs = {"good": 0.0, "mild": 0.0, "severe": 0.0}
+display_pred = "good"
+display_dist = 0.0
+display_latency = 0.0 
+is_severe_sound = False
+
+# --- Left Column ---
+with col_left:
+    tab1, tab2 = st.tabs(["📹 Live Webcam", "🖼️ Upload Photo"])
+
+    with tab1:
+        top_controls = st.container()
+
+        ctx = webrtc_streamer(
+            key="posture-pro",
+            video_processor_factory=VideoProcessor,
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}),
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
+        )
+        
+        with top_controls:
+            calib_msg_ph = st.empty()
+            if st.button("📏 Set Current Posture as Standard", use_container_width=True, type="primary"):
+                if ctx and ctx.video_processor:
+                    ctx.video_processor.calibrate_now = True
+                    calib_msg_ph.success("✅ Standard posture set!")
+                else: calib_msg_ph.warning("Wait for webcam to start.")
+            st.markdown("---")
+
+    with tab2:
+        uploaded_file = st.file_uploader("Upload an image for diagnosis", type=['jpg', 'jpeg', 'png'])
+        if uploaded_file and model:
+            image = Image.open(uploaded_file)
+            img_np = np.array(image.convert('RGB'))
+            h, w, c = img_np.shape
+            
+            # [수정] 업로드 모드에서도 perf_counter 사용
+            u_start = time.perf_counter()
+
+            with mp_pose.Pose(static_image_mode=True, min_detection_confidence=0.5, model_complexity=1) as pose:
+                results = pose.process(img_np)
+                
+                if results.pose_landmarks:
+                    landmarks = results.pose_landmarks.landmark
+                    features, keypoints = extract_features_from_landmarks(landmarks, img_np.shape)
+                    
+                    probs = model.predict_proba([features])[0]
+                    classes = model.classes_
+                    display_probs = {cls: p for cls, p in zip(classes, probs)}
+                    display_pred = model.predict([features])[0]
+                    
+                    u_end = time.perf_counter()
+                    display_latency = (u_end - u_start) * 1000
+
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+                    img_visual = draw_visuals(img_bgr, keypoints, display_pred)
+                    st.image(cv2.cvtColor(img_visual, cv2.COLOR_BGR2RGB), caption="Analysis Result", use_column_width=True)
+                else:
+                    st.error("⚠️ No person detected in the image.")
+        elif uploaded_file and not model:
+            st.error("❌ Model file (posture_model.pkl) is missing.")
+
+# --- Sync ---
+if ctx and ctx.state.playing and ctx.video_processor:
+    display_probs = ctx.video_processor.latest_probs
+    display_pred = ctx.video_processor.latest_pred
+    display_dist = ctx.video_processor.latest_distance
+    display_latency = ctx.video_processor.latest_latency
+    
+    if display_pred == "severe":
+        is_severe_sound = True
+
+# --- Right Column ---
+with col_right:
+    st.markdown("### 📊 Status Report")
+    
+    kpi_col1, kpi_col2 = st.columns(2)
+    with kpi_col1:
+        st.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">Program Accuracy (KPI)</div>
+            <div class="kpi-value">{FIXED_MODEL_ACCURACY}%</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with kpi_col2:
+        latency_ph = st.empty()
+        # [수정] 소수점 1자리까지 표시 (int 제거) -> 0.0ms 방지
+        latency_ph.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">System Latency</div>
+            <div class="kpi-value">{display_latency:.1f} ms</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    status_ph = st.empty()
+    advice_ph = st.empty()
+    st.markdown("---")
+    
+    st.markdown("### Posture Scores")
+    st.write("Good:"); bar_good_ph = st.progress(0)
+    st.write("Mild:"); bar_mild_ph = st.progress(0)
+    st.write("Severe:"); bar_severe_ph = st.progress(0)
+    st.markdown("---")
+    
+    dist_ph = st.empty() 
+    sound_ph = st.empty()
+    tts_ph = st.empty()
+
+    # Update UI 
+    pred = display_pred
+    probs = display_probs
+
+    if pred == "good":
+        status_ph.markdown("<div class='good-text'>GOOD 😊</div>", unsafe_allow_html=True)
+        advice_ph.markdown("<div class='advice-box'>✅ Perfect! Keep it up.</div>", unsafe_allow_html=True)
+        tts_ph.markdown("<script>updatePostureStatus('GOOD');</script>", unsafe_allow_html=True)
+    elif pred == "mild":
+        status_ph.markdown("<div class='mild-text'>MILD 😐</div>", unsafe_allow_html=True)
+        advice_ph.markdown("<div class='advice-box'>💡 Lift head slightly.<br>Relax shoulders.</div>", unsafe_allow_html=True)
+        tts_ph.markdown("<script>updatePostureStatus('MILD');</script>", unsafe_allow_html=True)
+    else:
+        status_ph.markdown("<div class='severe-text'>SEVERE 🐢</div>", unsafe_allow_html=True)
+        advice_ph.markdown("<div class='advice-box'>🚨 <b>Pull chin back!</b><br>Open chest.</div>", unsafe_allow_html=True)
+        tts_ph.markdown("<script>updatePostureStatus('SEVERE');</script>", unsafe_allow_html=True)
+
+    g, m, s = probs.get("good", 0.0)*100, probs.get("mild", 0.0)*100, probs.get("severe", 0.0)*100
+    bar_good_ph.progress(int(g), text=f"{g:.1f}%")
+    bar_mild_ph.progress(int(m), text=f"{m:.1f}%")
+    bar_severe_ph.progress(int(s), text=f"{s:.1f}%")
+
+    if ctx and ctx.state.playing:
+        dist_ph.markdown(f"Deviation: **{display_dist:.3f}**")
+    else:
+        dist_ph.empty() 
+        latency_ph.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">System Latency</div>
+            <div class="kpi-value">{display_latency:.1f} ms</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    SOUND_FILE = "alert.mp3"
+
+# --- Main Loop ---
+last_sound_time = 0
+SOUND_INTERVAL = 2.0
+
+if ctx and ctx.state.playing:
+    while True:
+        if not ctx.state.playing: break
+        
+        vp = ctx.video_processor
+        if vp:
+            probs = vp.latest_probs
+            pred = vp.latest_pred
+            dist = vp.latest_distance
+            lat = vp.latest_latency
+            
+            # [수정] 소수점 1자리까지 표시하여 0ms 방지
+            latency_ph.markdown(f"""
+            <div class="kpi-box">
+                <div class="kpi-title">System Latency</div>
+                <div class="kpi-value">{lat:.1f} ms</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            if pred == "good":
+                status_ph.markdown("<div class='good-text'>GOOD 😊</div>", unsafe_allow_html=True)
+                advice_ph.markdown("<div class='advice-box'>✅ Perfect! Keep it up.</div>", unsafe_allow_html=True)
+            elif pred == "mild":
+                status_ph.markdown("<div class='mild-text'>MILD 😐</div>", unsafe_allow_html=True)
+                advice_ph.markdown("<div class='advice-box'>💡 Lift head slightly.<br>Relax shoulders.</div>", unsafe_allow_html=True)
+            else:
+                status_ph.markdown("<div class='severe-text'>SEVERE 🐢</div>", unsafe_allow_html=True)
+                advice_ph.markdown("<div class='advice-box'>🚨 <b>Pull chin back!</b><br>Open chest.</div>", unsafe_allow_html=True)
+            
+            g, m, s = probs.get("good", 0.0)*100, probs.get("mild", 0.0)*100, probs.get("severe", 0.0)*100
+            bar_good_ph.progress(int(g), text=f"{g:.1f}%")
+            bar_mild_ph.progress(int(m), text=f"{m:.1f}%")
+            bar_severe_ph.progress(int(s), text=f"{s:.1f}%")
+            dist_ph.markdown(f"Deviation: **{dist:.3f}**")
+
+            if pred == "severe":
+                current_time = time.time()
+                if current_time - last_sound_time > SOUND_INTERVAL:
+                    if os.path.exists(SOUND_FILE):
+                        sound_html = get_audio_html(SOUND_FILE)
+                        sound_ph.markdown(sound_html, unsafe_allow_html=True)
+                        last_sound_time = current_time
+            else:
+                sound_ph.empty()
+        
+        time.sleep(0.1)
