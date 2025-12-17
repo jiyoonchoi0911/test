@@ -11,6 +11,11 @@ from PIL import Image
 from collections import deque
 from streamlit_webrtc import webrtc_streamer, VideoTransformerBase, WebRtcMode, RTCConfiguration
 
+# --- [설정] 모델 테스트 결과 입력 (KPI용) ---
+# 이전에 Colab 등에서 확인한 모델의 테스트 정확도를 입력하세요.
+# (실시간 영상에는 정답이 없으므로, 프로그램의 성능 스펙을 표시하는 방식입니다)
+FIXED_MODEL_ACCURACY = 94.5  # 예: 94.5%
+
 # --- Page Configuration ---
 st.set_page_config(page_title="AI Posture Correction Pro", page_icon="🐢", layout="wide")
 
@@ -31,7 +36,7 @@ def get_audio_html(file_path):
     with open(file_path, "rb") as f:
         data = f.read()
     b64 = base64.b64encode(data).decode()
-    unique_id = time.time() 
+    unique_id = time.time()
     return f"""
         <audio autoplay="true" style="display:none;">
             <source src="data:audio/mp3;base64,{b64}" type="audio/mp3">
@@ -47,8 +52,8 @@ def get_voice_script():
         function speakPostureStatus(status) {
             if (!('speechSynthesis' in window)) return;
             var text = '';
-            if (status === 'GOOD') { text = 'Posture is good.'; } 
-            else if (status === 'MILD') { text = 'Posture is mild.'; } 
+            if (status === 'GOOD') { text = 'Posture is good.'; }
+            else if (status === 'MILD') { text = 'Posture is mild.'; }
             else if (status === 'SEVERE') { text = 'Posture is severe.'; }
             if (text === '') return;
             var utterance = new SpeechSynthesisUtterance(text);
@@ -73,6 +78,18 @@ st.markdown("""
     .advice-box { background-color: #fff9c4; padding: 15px; border-radius: 10px; border-left: 5px solid #fbc02d; font-size: 18px; font-weight: bold; color: #333; margin-top: 10px; margin-bottom: 20px; }
     @keyframes blink { 50% { opacity: 0.5; } }
     .stProgress > div > div > div > div { background-color: #2ecc71; }
+    
+    /* KPI Box Style */
+    .kpi-box {
+        border: 1px solid #ddd;
+        padding: 10px;
+        border-radius: 5px;
+        background-color: #f9f9f9;
+        text-align: center;
+        margin-bottom: 10px;
+    }
+    .kpi-title { font-size: 14px; color: #666; }
+    .kpi-value { font-size: 24px; font-weight: bold; color: #333; }
     </style>
     """, unsafe_allow_html=True)
 
@@ -134,11 +151,17 @@ class VideoProcessor(VideoTransformerBase):
         self.distance_history = deque(maxlen=10)
         self.latest_probs = {"good": 0.0, "mild": 0.0, "severe": 0.0}
         self.latest_pred = "good"; self.latest_distance = 0.0
+        # [NEW] 지연시간 측정을 위한 변수
+        self.latest_latency = 0.0
 
     def recv(self, frame):
+        # [NEW] 시간 측정 시작
+        start_time = time.time()
+
         img = frame.to_ndarray(format="bgr24"); h, w, _ = img.shape
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         results = self.pose.process(img_rgb)
+        
         if results.pose_landmarks:
             landmarks = results.pose_landmarks.landmark
             try:
@@ -163,6 +186,11 @@ class VideoProcessor(VideoTransformerBase):
                 draw_visuals(img, keypoints, self.latest_pred)
 
             except Exception: pass
+        
+        # [NEW] 시간 측정 종료 및 지연시간 계산 (ms 단위)
+        end_time = time.time()
+        self.latest_latency = (end_time - start_time) * 1000
+
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 # --- Layout Structure ---
@@ -172,6 +200,7 @@ col_left, col_right = st.columns([3, 2])
 display_probs = {"good": 0.0, "mild": 0.0, "severe": 0.0}
 display_pred = "good"
 display_dist = 0.0
+display_latency = 0.0 # [NEW] 초기값
 is_severe_sound = False
 
 # --- Left Column: Input (Webcam or Upload) ---
@@ -180,7 +209,6 @@ with col_left:
 
     # TAB 1: Webcam
     with tab1:
-        # Create a container at the TOP for the button
         top_controls = st.container()
 
         ctx = webrtc_streamer(
@@ -192,7 +220,6 @@ with col_left:
             async_processing=True,
         )
         
-        # Render Button inside Top Container (Above Video)
         with top_controls:
             calib_msg_ph = st.empty()
             if st.button("📏 Set Current Posture as Standard", use_container_width=True, type="primary"):
@@ -210,7 +237,9 @@ with col_left:
             img_np = np.array(image.convert('RGB'))
             h, w, c = img_np.shape
             
-            # MediaPipe Process
+            # Start timer for upload mode latency
+            u_start = time.time()
+
             with mp_pose.Pose(static_image_mode=True, min_detection_confidence=0.5, model_complexity=1) as pose:
                 results = pose.process(img_np)
                 
@@ -218,13 +247,15 @@ with col_left:
                     landmarks = results.pose_landmarks.landmark
                     features, keypoints = extract_features_from_landmarks(landmarks, img_np.shape)
                     
-                    # AI Model Prediction (No calibration needed for static image)
                     probs = model.predict_proba([features])[0]
                     classes = model.classes_
                     display_probs = {cls: p for cls, p in zip(classes, probs)}
                     display_pred = model.predict([features])[0]
                     
-                    # Draw visual on image
+                    # Upload mode latency
+                    u_end = time.time()
+                    display_latency = (u_end - u_start) * 1000
+
                     img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
                     img_visual = draw_visuals(img_bgr, keypoints, display_pred)
                     st.image(cv2.cvtColor(img_visual, cv2.COLOR_BGR2RGB), caption="Analysis Result", use_column_width=True)
@@ -238,13 +269,36 @@ if ctx and ctx.state.playing and ctx.video_processor:
     display_probs = ctx.video_processor.latest_probs
     display_pred = ctx.video_processor.latest_pred
     display_dist = ctx.video_processor.latest_distance
-    # Trigger sound only on webcam mode logic
+    display_latency = ctx.video_processor.latest_latency # [NEW] 데이터 받아오기
+    
     if display_pred == "severe":
         is_severe_sound = True
 
 # --- Right Column: Live Status & Scores (Unified Display) ---
 with col_right:
     st.markdown("### 📊 Status Report")
+    
+    # [NEW] KPI Display Area (System Performance)
+    # 프로그램의 정확도와 실시간 처리 속도를 보여주는 공간입니다.
+    kpi_col1, kpi_col2 = st.columns(2)
+    with kpi_col1:
+        st.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">Program Accuracy (KPI)</div>
+            <div class="kpi-value">{FIXED_MODEL_ACCURACY}%</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with kpi_col2:
+        # 지연시간은 실시간으로 업데이트 되도록 빈 공간(placeholder) 생성
+        latency_ph = st.empty()
+        # 초기값 표시
+        latency_ph.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">System Latency</div>
+            <div class="kpi-value">{int(display_latency)} ms</div>
+        </div>
+        """, unsafe_allow_html=True)
+
     status_ph = st.empty()
     advice_ph = st.empty()
     st.markdown("---")
@@ -255,7 +309,7 @@ with col_right:
     st.write("Severe:"); bar_severe_ph = st.progress(0)
     st.markdown("---")
     
-    dist_ph = st.empty() # For deviation
+    dist_ph = st.empty() 
     sound_ph = st.empty()
     tts_ph = st.empty()
 
@@ -287,15 +341,18 @@ with col_right:
     if ctx and ctx.state.playing:
         dist_ph.markdown(f"Deviation: **{display_dist:.3f}**")
     else:
-        dist_ph.empty() # Hide deviation for photo mode
+        dist_ph.empty() 
+        # 사진 업로드 모드일 때는 지연시간 한 번 업데이트
+        latency_ph.markdown(f"""
+        <div class="kpi-box">
+            <div class="kpi-title">System Latency</div>
+            <div class="kpi-value">{int(display_latency)} ms</div>
+        </div>
+        """, unsafe_allow_html=True)
 
     # 4. Sound Logic (Only for Webcam Loop)
     SOUND_FILE = "alert.mp3"
     if ctx and ctx.state.playing:
-        # We need a loop for sound timing, but Streamlit execution model means
-        # this part runs once per re-run.
-        # However, webrtc context runs in background. 
-        # To make sound work reliably in loop, we rely on the main loop below.
         pass
 
 # --- Main Loop for Sound & Continuous Updates (Webcam Only) ---
@@ -312,8 +369,17 @@ if ctx and ctx.state.playing:
             probs = vp.latest_probs
             pred = vp.latest_pred
             dist = vp.latest_distance
+            lat = vp.latest_latency # [NEW] 실시간 지연시간 가져오기
             
             # Re-update UI placeholders inside loop for real-time effect
+            # [NEW] 지연시간 업데이트
+            latency_ph.markdown(f"""
+            <div class="kpi-box">
+                <div class="kpi-title">System Latency</div>
+                <div class="kpi-value">{int(lat)} ms</div>
+            </div>
+            """, unsafe_allow_html=True)
+
             if pred == "good":
                 status_ph.markdown("<div class='good-text'>GOOD 😊</div>", unsafe_allow_html=True)
                 advice_ph.markdown("<div class='advice-box'>✅ Perfect! Keep it up.</div>", unsafe_allow_html=True)
